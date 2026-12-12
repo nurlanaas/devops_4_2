@@ -1,0 +1,76 @@
+name: migration
+"on":
+  push:
+    branches: [migration]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+concurrency: natan26711-4
+
+jobs:
+  lab:
+    runs-on: [self-hosted, macOS]
+    timeout-minutes: 20
+    env:
+      DB_MYSQL_ROOT_PASSWORD: ${{ secrets.DB_MYSQL_ROOT_PASSWORD }}
+      MM_PASSWORD: ${{ secrets.MM_PASSWORD }}
+      DB_POSTGRES_PASSWORD: ${{ secrets.DB_POSTGRES_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Backup, migrate and verify Mattermost
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          old() { docker compose -f legacy/docker-compose.yaml "$@"; }
+          prod() { docker compose -f docker-compose.prod.yaml "$@"; }
+          pg() { prod exec -T postgres "$@"; }
+          mysql_query() {
+            old exec -T mysql sh -ec 'export MYSQL_PWD="$MYSQL_ROOT_PASSWORD"; exec "$@"' sh "$@"
+          }
+
+          state="$HOME/Library/Application Support/DevOpsLab4"
+          mkdir -p "$state"
+          prod up -d --wait postgres
+
+          if pg sh -ec 'test -f "$PGDATA/.migration_completed"'; then
+            echo "Migration already completed"
+          else
+            test -z "$(prod ps -q mattermost)"
+            old up -d --wait mysql
+            old stop mattermost
+            count=$(mysql_query mysql -N mattermost -e 'SELECT count(*) FROM Posts')
+            (( count >= 3 ))
+            backup=$(mktemp "$state/mysql.XXXXXX")
+            mysql_query mysqldump --single-transaction mattermost > "$backup"
+            test -s "$backup"
+            echo "MySQL backup created"
+
+            prod --profile transfer run --rm --no-deps -T schema > "$state/schema.log" 2>&1 ||
+              { echo "Schema setup failed; see private $state/schema.log"; exit 1; }
+            prod --profile transfer run --rm --no-deps -T loader > "$state/loader.log" 2>&1 ||
+              { echo "Data transfer failed; see private $state/loader.log"; exit 1; }
+            test "$(pg psql -U postgres -d mattermost -Atc 'SELECT count(*) FROM posts')" = "$count"
+            echo "Post count verified: $count"
+            pg sh -ec 'touch "$PGDATA/.migration_completed"'
+          fi
+
+          prod up -d --remove-orphans
+          url=http://127.0.0.1:18065
+          ready=false
+          for attempt in {1..40}; do
+            if curl -fsS --max-time 5 "$url/api/v4/system/ping" 2>/dev/null |
+              grep -E '"status"[[:space:]]*:[[:space:]]*"OK"' >/dev/null; then
+              ready=true
+              break
+            fi
+            sleep 4
+          done
+          test "$ready" = true || { echo "Mattermost did not become ready"; exit 1; }
+          test "$(curl -sS -o /dev/null -w '%{http_code}' "$url/")" = 200
+          old rm -fs mysql
+          echo "Mattermost is running on PostgreSQL"

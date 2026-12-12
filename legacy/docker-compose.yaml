@@ -1,0 +1,39 @@
+name: natan26711legacy
+
+services:
+  mysql:
+    image: mysql:8.0
+    command:
+      - --default-authentication-plugin=mysql_native_password
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_general_ci
+    environment:
+      MYSQL_ROOT_PASSWORD: ${DB_MYSQL_ROOT_PASSWORD:?}
+      MYSQL_DATABASE: mattermost
+      MYSQL_USER: mmuser
+      MYSQL_PASSWORD: ${MM_PASSWORD:?}
+    volumes:
+      - mysql:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 --silent"]
+      interval: 5s
+      retries: 40
+
+  mattermost:
+    image: mattermost/mattermost-team-edition:9.5.0
+    platform: linux/amd64
+    depends_on:
+      mysql:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:18065:8065"
+    environment:
+      MM_SQLSETTINGS_DRIVERNAME: mysql
+      MM_SQLSETTINGS_DATASOURCE: "mmuser:${MM_PASSWORD:?}@tcp(mysql:3306)/mattermost?charset=utf8mb4&readTimeout=30s&writeTimeout=30s"
+      MM_SERVICESETTINGS_SITEURL: http://127.0.0.1:18065
+    volumes:
+      - data:/mattermost/data
+
+volumes:
+  mysql:
+  data:

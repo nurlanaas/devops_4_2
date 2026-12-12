@@ -1,0 +1,71 @@
+name: natan26711p4
+
+services:
+  postgres:
+    image: postgres:15-alpine
+    environment:
+      POSTGRES_DB: mattermost
+      POSTGRES_PASSWORD: ${DB_POSTGRES_PASSWORD:?}
+    volumes:
+      - pg_native:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres", "-d", "mattermost", "-h", "127.0.0.1"]
+      interval: 4s
+      retries: 30
+
+  mattermost:
+    image: mattermost/mattermost-team-edition:12.0.1
+    platform: linux/amd64
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:18065:8065"
+    environment:
+      MM_SQLSETTINGS_DRIVERNAME: postgres
+      MM_SQLSETTINGS_DATASOURCE: "postgres://postgres:${DB_POSTGRES_PASSWORD:?}@postgres:5432/mattermost?sslmode=disable"
+      MM_SERVICESETTINGS_SITEURL: http://127.0.0.1:18065
+    volumes:
+      - data:/mattermost/data
+
+  schema:
+    profiles: [transfer]
+    image: mattermost/mattermost-team-edition:9.5.0
+    platform: linux/amd64
+    environment:
+      MM_SQLSETTINGS_DRIVERNAME: postgres
+      MM_SQLSETTINGS_DATASOURCE: "postgres://postgres:${DB_POSTGRES_PASSWORD:?}@postgres:5432/mattermost?sslmode=disable"
+    entrypoint: ["/mattermost/bin/mattermost", "db", "migrate"]
+
+  loader:
+    profiles: [transfer]
+    image: mattermost/mattermost-pgloader:latest
+    platform: linux/amd64
+    networks: [default, old]
+    environment:
+      MM_PASSWORD: ${MM_PASSWORD:?}
+      DB_POSTGRES_PASSWORD: ${DB_POSTGRES_PASSWORD:?}
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        umask 077
+        cat > /tmp/migration.load <<EOF
+        LOAD DATABASE
+          FROM mysql://mmuser:$$MM_PASSWORD@mysql/mattermost
+          INTO postgresql://postgres:$$DB_POSTGRES_PASSWORD@postgres/mattermost
+          WITH data only, truncate, create no tables, include no drop
+          EXCLUDING TABLE NAMES MATCHING 'db_migrations'
+          ALTER SCHEMA 'mattermost' RENAME TO 'public';
+        EOF
+        pgloader /tmp/migration.load
+
+networks:
+  old:
+    external: true
+    name: natan26711legacy_default
+
+volumes:
+  pg_native:
+  data:
+    external: true
+    name: natan26711legacy_data
